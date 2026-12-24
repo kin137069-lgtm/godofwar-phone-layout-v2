@@ -1,0 +1,61 @@
+name: Build phone layout v2 IPA (ubuntu cross-compile)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang + lld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm file > /dev/null
+          clang++ --version | head -1
+      - name: Fetch iPhoneOS SDK (theos, sparse)
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdks
+          cd sdks && git sparse-checkout set iPhoneOS16.5.sdk
+          ls iPhoneOS16.5.sdk/System/Library/Frameworks | head
+      - name: Compile v2 overlay dylib (arm64 iOS, cross)
+        run: |
+          SDK=$PWD/sdks/iPhoneOS16.5.sdk
+          clang++ -dynamiclib -std=c++17 -fobjc-arc -fblocks \
+            -target arm64-apple-ios15.0 -isysroot "$SDK" \
+            -Wno-deprecated-declarations -Wno-objc-root-class \
+            -install_name @executable_path/Frameworks/GowV2Overlay.dylib \
+            -framework UIKit -framework Foundation -framework GameController \
+            -framework CoreText -framework UniformTypeIdentifiers \
+            -undefined dynamic_lookup -fuse-ld=lld \
+            inject/GowV2Overlay.mm -o GowV2Overlay.dylib
+          file GowV2Overlay.dylib
+          llvm-objdump -p GowV2Overlay.dylib | grep -A2 LC_ID_DYLIB || true
+          llvm-nm -u GowV2Overlay.dylib | head -20 || true
+      - name: Fetch the build13 IPA Hamza sent (Drive, not in git)
+        run: |
+          curl -L --fail -o build13.ipa \
+            "https://drive.usercontent.google.com/download?id=1ZZ32FMzTsNmlsJ3B-Ih8ew3s05wAl3Q0&export=download&confirm=t"
+          ls -lh build13.ipa
+          echo "7b9c9d9bb5fc5b2c519b30173fc7bc86ea4efec33085ddbe9ccbc7449aa2fb2f  build13.ipa" | sha256sum -c -
+      - name: Inject v2 overlay and verify
+        run: |
+          python3 scripts/inject.py build13.ipa GowV2Overlay.dylib GodOfWar-1.0-build13-phone-v2.ipa
+          ls -lh GodOfWar-1.0-build13-phone-v2.ipa
+          sha256sum GodOfWar-1.0-build13-phone-v2.ipa
+          python3 - <<'PY'
+          import zipfile, plistlib
+          a = zipfile.ZipFile('build13.ipa'); b = zipfile.ZipFile('GodOfWar-1.0-build13-phone-v2.ipa')
+          print('added', [n for n in b.namelist() if n not in a.namelist()])
+          print('changed', [n for n in a.namelist() if a.read(n) != b.read(n)])
+          exe = b.read('Payload/God of War.app/ps2run')
+          assert b'@executable_path/Frameworks/GowV2Overlay.dylib' in exe[:6000]
+          dyl = b.read('Payload/God of War.app/Frameworks/GowV2Overlay.dylib')
+          assert dyl[:4] == b'\xcf\xfa\xed\xfe'
+          info = plistlib.loads(b.read('Payload/God of War.app/Info.plist'))
+          print(info['CFBundleIdentifier'], info['CFBundleShortVersionString'], info['CFBundleVersion'])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GodOfWar-phone-v2-ipa
+          path: GodOfWar-1.0-build13-phone-v2.ipa
