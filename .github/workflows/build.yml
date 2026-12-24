@@ -1,0 +1,46 @@
+name: Build phone layout v2 IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile v2 overlay dylib (arm64 iOS)
+        run: |
+          xcodebuild -version | head -1
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang++ -dynamiclib -std=c++17 -fobjc-arc -fblocks \
+            -target arm64-apple-ios17.0 -isysroot "$SDK" \
+            -Wno-deprecated-declarations \
+            -install_name @executable_path/Frameworks/GowV2Overlay.dylib \
+            -framework UIKit -framework Foundation -framework GameController \
+            -framework CoreText -framework UniformTypeIdentifiers \
+            -undefined dynamic_lookup \
+            inject/GowV2Overlay.mm -o GowV2Overlay.dylib
+          codesign -f -s - GowV2Overlay.dylib
+          file GowV2Overlay.dylib
+          otool -L GowV2Overlay.dylib
+          nm -u GowV2Overlay.dylib | head -20
+      - name: Fetch the build13 IPA Hamza sent (Drive, not in git)
+        run: |
+          curl -L --fail -o build13.ipa \
+            "https://drive.usercontent.google.com/download?id=1ZZ32FMzTsNmlsJ3B-Ih8ew3s05wAl3Q0&export=download&confirm=t"
+          ls -lh build13.ipa
+          echo "7b9c9d9bb5fc5b2c519b30173fc7bc86ea4efec33085ddbe9ccbc7449aa2fb2f  build13.ipa" | shasum -a 256 -c -
+      - name: Inject v2 overlay
+        run: |
+          python3 scripts/inject.py build13.ipa GowV2Overlay.dylib GodOfWar-1.0-build13-phone-v2.ipa
+          ls -lh GodOfWar-1.0-build13-phone-v2.ipa
+          shasum -a 256 GodOfWar-1.0-build13-phone-v2.ipa
+          unzip -l GodOfWar-1.0-build13-phone-v2.ipa
+          mkdir -p verify && cd verify && unzip -o -q ../GodOfWar-1.0-build13-phone-v2.ipa
+          otool -L "Payload/God of War.app/ps2run" | grep -i GowV2
+          file "Payload/God of War.app/Frameworks/GowV2Overlay.dylib"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "Payload/God of War.app/Info.plist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GodOfWar-phone-v2-ipa
+          path: GodOfWar-1.0-build13-phone-v2.ipa
