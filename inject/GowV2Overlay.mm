@@ -62,9 +62,12 @@ static void gowLog(NSString *msg) {
     gowAppendLog(@"GOW2.log", line);
 }
 static BOOL gowV2Hidden(void) {
+    // editorfix2 ROOT: was `|| gowV2Hidden()` infinite recursion ->
+    // stack overflow on Touch Layout (sync->hidden) when shown.
     return [defs() boolForKey:@"GOW.touchHidden"] ||
-           gowV2Hidden();
+           [defs() boolForKey:@"GOW2.touchHidden"];
 }
+static void gowDeep(NSString *msg){ gowLog([@"deep editorfix2 " stringByAppendingString:msg]); }
 static void gowV2SetHidden(BOOL hidden) {
     [defs() setBool:hidden forKey:@"GOW.touchHidden"];
     [defs() setBool:hidden forKey:@"GOW2.touchHidden"];
@@ -769,12 +772,12 @@ static double gowControlSize() {
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        self.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.35];
+        gowDeep(@"editor init step1 frame"); self.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.35];
         self.preview = [[GowV2OverlayView alloc] initWithFrame:frame];
         self.preview.editorPreview = YES;
         self.preview.userInteractionEnabled = NO;
         [self addSubview:self.preview];
-        self.handles = [NSMutableDictionary dictionary];
+        gowDeep(@"editor init step2 preview ok, handles"); self.handles = [NSMutableDictionary dictionary];
         for (NSArray *d in [self editorDefs]) {
             UIView *h = [UIView new];
             h.accessibilityIdentifier = d[0];
@@ -792,7 +795,7 @@ static double gowControlSize() {
         UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc]
             initWithTarget:self action:@selector(pinchEditor:)];
         [self addGestureRecognizer:pinch];
-        self.topBar = [UIView new];
+        gowDeep(@"editor init step3 handles ok, topbar"); self.topBar = [UIView new];
         self.topBar.backgroundColor =
             [[UIColor blackColor] colorWithAlphaComponent:0.74];
         self.topBar.layer.cornerRadius = 14;
@@ -850,10 +853,12 @@ static double gowControlSize() {
         hint.tag = 7;
         hint.userInteractionEnabled = NO;
         [self addSubview:hint];
+        gowDeep(@"editor init step4 done");
     }
     return self;
 }
 - (void)sync {
+    gowDeep([NSString stringWithFormat:@"editor sync enter hidden=%d", gowV2Hidden()]);
     double opacity = gowControlOpacity(), scale = gowControlSize();
     self.opacitySlider.value = (float)opacity;
     self.opacityLabel.text =
@@ -1237,7 +1242,12 @@ static BOOL gowv2_editorOpen(id shell) {
         return [[shell valueForKey:@"touchEditorOpen"] boolValue];
     } @catch (__unused NSException *e) { return NO; }
 }
+static BOOL g_showingEditor=NO;
 static void gowv2_showEditor(id shell) {
+    if (g_showingEditor) { gowDeep(@"showEditor reentry skipped"); return; }
+    g_showingEditor=YES;
+    @try {
+    gowDeep([NSString stringWithFormat:@"showEditor enter shell=%@ bounds=%@", NSStringFromClass([shell class]), NSStringFromCGRect(((UIViewController*)shell).view.bounds)]);
     UIView *host = ((UIViewController *)shell).view;
     BOOL landscape =
         CGRectGetWidth(host.bounds) > CGRectGetHeight(host.bounds);
@@ -1252,16 +1262,21 @@ static void gowv2_showEditor(id shell) {
         [ed layoutIfNeeded];
         if (wasHidden) gowLog(@"v2 editor opened (nine controls)");
     } else {
-        ed.hidden = YES; // revealed by viewWillLayout once rotated
+        ed.hidden = YES; gowDeep(@"showEditor portrait, waiting rotation");
     }
+    gowDeep([NSString stringWithFormat:@"showEditor exit ed=%@ hidden=%d frame=%@", NSStringFromClass([ed class]), ed.hidden, NSStringFromCGRect(ed.frame)]);
+    } @catch (NSException *e) { gowDeep([NSString stringWithFormat:@"showEditor EXCEPTION %@ %@ %@", e.name,e.reason,e.callStackSymbols]); }
+    g_showingEditor=NO;
 }
-static void gowv2_viewDidLoad(id self, SEL cmd) {
+static void gowv2_viewDidLoad(id self, SEL cmd) { gowDeep(@"hook viewDidLoad enter");
     if (g_origViewDidLoad) g_origViewDidLoad(self, cmd);
     gowv2_hideOldEditor(self);
     gowv2_relabel(((UIViewController *)self).view);
-    gowLog(@"dylib loaded, launcher editor hook active");
+    gowLog(@"dylib loaded, launcher editor hook active editorfix2");
 }
 static void gowv2_viewWillLayout(id self, SEL cmd) {
+    static int layoutCount=0; layoutCount++;
+    if (layoutCount<5 || gowv2_editorOpen(self)) gowDeep([NSString stringWithFormat:@"hook viewWillLayout enter #%d open=%d bounds=%@",layoutCount,gowv2_editorOpen(self),NSStringFromCGRect(((UIViewController*)self).view.bounds)]);
     if (g_origViewWillLayout) g_origViewWillLayout(self, cmd);
     // Original may have unhidden the old PS2 editor; never show it.
     gowv2_hideOldEditor(self);
@@ -1275,14 +1290,15 @@ static void gowv2_viewWillLayout(id self, SEL cmd) {
     }
 }
 static void gowv2_touchLayout(id self, SEL cmd) {
-    gowV2Migrate();
+    gowDeep([NSString stringWithFormat:@"hook touchLayout enter self=%@ sel=%@", NSStringFromClass([self class]), NSStringFromSelector(cmd)]);
+    gowV2Migrate(); gowDeep(@"hook touchLayout migrate ok");
     @try { [self setValue:@YES forKey:@"touchEditorOpen"]; }
     @catch (__unused NSException *e) {}
     if ([self respondsToSelector:@selector(requestLandscape)])
         [self performSelector:@selector(requestLandscape)];
-    gowv2_showEditor(self);
+    gowDeep(@"hook touchLayout before showEditor"); gowv2_showEditor(self); gowDeep(@"hook touchLayout exit");
 }
-static void gowv2_closeEditor(id self, SEL cmd) {
+static void gowv2_closeEditor(id self, SEL cmd) { gowDeep(@"hook closeTouchEditor enter");
     if (g_origCloseEditor) g_origCloseEditor(self, cmd);
     GowV2EditorView *ed = gowv2_editorFor(self, NO);
     if (ed) ed.hidden = YES;
@@ -1292,13 +1308,13 @@ static void gowv2_applySettings(id self, SEL cmd) {
     if (g_origApplySettings) g_origApplySettings(self, cmd);
     gowV2Migrate();
 }
-static void gowv2_setTouchHidden(id self, SEL cmd, BOOL hidden) {
+static void gowv2_setTouchHidden(id self, SEL cmd, BOOL hidden) { gowDeep([NSString stringWithFormat:@"hook setTouchHidden enter %d",hidden]);
     if (g_origSetTouchHidden) g_origSetTouchHidden(self, cmd, hidden);
     gowV2SetHidden(hidden);
     GowV2EditorView *ed = gowv2_editorFor(self, NO);
     if (ed) [ed sync];
 }
-static void gowv2_continue(id self, SEL cmd) {
+static void gowv2_continue(id self, SEL cmd) { gowDeep(@"hook continueTapped enter");
     gowV2Migrate();
     gowV2SetHidden(NO); // CONTINUE forces controls shown, both keys
     GowV2EditorView *ed = gowv2_editorFor(self, NO);
@@ -1318,7 +1334,10 @@ static void gowv2_hook(Class cls, SEL sel, IMP imp, IMP *origOut,
     gowLog([NSString stringWithFormat:@"hook ok %s", name]);
 }
 __attribute__((constructor)) static void gowv2_install(void) {
-    gowLog(@"dylib constructor loaded (editor fix)");
+    gowLog(@"dylib constructor loaded (editorfix2 crashfix+deep)");
+    NSSetUncaughtExceptionHandler([](NSException *e){
+        gowDeep([NSString stringWithFormat:@"UNCAUGHT %@ %@ stack=%@", e.name, e.reason, e.callStackSymbols]);
+    });
     // Stop the built-in overlay writer: its tick would publish
     // zero buttons over ours every frame.
     Class extras = objc_getClass("GowTouchExtras");
@@ -1362,7 +1381,7 @@ __attribute__((constructor)) static void gowv2_install(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                      (int64_t)(2.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            gowLog(@"dylib loaded (post-shell, editor fix)");
+            gowLog(@"dylib loaded (post-shell, editorfix2)");
         });
         g_v2poll = [NSTimer scheduledTimerWithTimeInterval:0.5
             repeats:YES block:^(NSTimer *timer) {
