@@ -32,6 +32,7 @@ jobs:
           file GowV2Overlay.dylib
           llvm-objdump -p GowV2Overlay.dylib | grep -A2 LC_ID_DYLIB || true
           llvm-nm -u GowV2Overlay.dylib | head -20 || true
+          strings GowV2Overlay.dylib | grep -E 'GowV2EditorView|v2 editor opened|phoneLayoutV2Fix1|Swipe evade' | sort -u
       - name: Fetch the build13 IPA Hamza sent (Drive, not in git)
         run: |
           curl -L --fail -o build13.ipa \
@@ -40,12 +41,12 @@ jobs:
           echo "7b9c9d9bb5fc5b2c519b30173fc7bc86ea4efec33085ddbe9ccbc7449aa2fb2f  build13.ipa" | sha256sum -c -
       - name: Inject v2 overlay and verify
         run: |
-          python3 scripts/inject.py build13.ipa GowV2Overlay.dylib GodOfWar-1.0-build13-phone-v2.ipa
-          ls -lh GodOfWar-1.0-build13-phone-v2.ipa
-          sha256sum GodOfWar-1.0-build13-phone-v2.ipa
+          python3 scripts/inject.py build13.ipa GowV2Overlay.dylib GodOfWar-1.0-build13-phone-v2-editorfix.ipa
+          ls -lh GodOfWar-1.0-build13-phone-v2-editorfix.ipa
+          sha256sum GodOfWar-1.0-build13-phone-v2-editorfix.ipa
           python3 - <<'PY'
           import zipfile, plistlib
-          a = zipfile.ZipFile('build13.ipa'); b = zipfile.ZipFile('GodOfWar-1.0-build13-phone-v2.ipa')
+          a = zipfile.ZipFile('build13.ipa'); b = zipfile.ZipFile('GodOfWar-1.0-build13-phone-v2-editorfix.ipa')
           print('added', [n for n in b.namelist() if n not in a.namelist()])
           print('changed', [n for n in a.namelist() if a.read(n) != b.read(n)])
           exe = b.read('Payload/God of War.app/ps2run')
@@ -57,5 +58,5 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: GodOfWar-phone-v2-ipa
-          path: GodOfWar-1.0-build13-phone-v2.ipa
+          name: GodOfWar-phone-v2-editorfix-ipa
+          path: GodOfWar-1.0-build13-phone-v2-editorfix.ipa

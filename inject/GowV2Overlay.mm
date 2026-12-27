@@ -38,23 +38,54 @@ static BOOL g_shellShown = NO;
 // Session log (Documents/GOW.log, fresh every boot) so a device
 // report can show whether the overlay installed and which window
 // it ended up in.
-static NSString *gowLogPath(void) {
+static void gowAppendLog(NSString *name, NSString *line) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(
         NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    return [docs stringByAppendingPathComponent:@"GOW2.log"];
-}
-static void gowLog(NSString *msg) {
-    NSString *line = [NSString stringWithFormat:@"%@ %@\n",
-        [NSDate date], msg];
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:gowLogPath()];
+    if (!docs.length) return;
+    NSString *path = [docs stringByAppendingPathComponent:name];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
     if (!fh) {
-        [line writeToFile:gowLogPath() atomically:YES
+        [line writeToFile:path atomically:YES
                  encoding:NSUTF8StringEncoding error:nil];
         return;
     }
     [fh seekToEndOfFile];
     [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
     [fh closeFile];
+}
+static void gowLog(NSString *msg) {
+    // Both logs: Hamza sends GOW.log, so v2 proof must live there
+    // too, not only in GOW2.log (2026-12-27 screenshot/log verdict).
+    NSString *line = [NSString stringWithFormat:@"%@ v2: %@\n",
+        [NSDate date], msg];
+    gowAppendLog(@"GOW.log", line);
+    gowAppendLog(@"GOW2.log", line);
+}
+static BOOL gowV2Hidden(void) {
+    return [defs() boolForKey:@"GOW.touchHidden"] ||
+           gowV2Hidden();
+}
+static void gowV2SetHidden(BOOL hidden) {
+    [defs() setBool:hidden forKey:@"GOW.touchHidden"];
+    [defs() setBool:hidden forKey:@"GOW2.touchHidden"];
+    [defs() synchronize];
+}
+static void gowV2Migrate(void) {
+    if ([defs() boolForKey:@"GOW.phoneLayoutV2Fix1"]) return;
+    for (NSString *n in @[@"L2", @"L1", @"R1", @"R2", @"dpad", @"lstick",
+                          @"rstick", @"triangle", @"square", @"circle",
+                          @"cross", @"L3", @"R3", @"select", @"start",
+                          @"rage", @"evade", @"magicnext", @"block", @"magic",
+                          @"menu", @"action", @"jump", @"atk"])
+        [defs() removeObjectForKey:
+            [@"GOW.touchLayout." stringByAppendingString:n]];
+    [defs() setDouble:0.60 forKey:@"GOW.controlOpacity"];
+    [defs() setDouble:1.0 forKey:@"GOW.controlSize"];
+    [defs() setBool:YES forKey:@"GOW.fingerLook"]; // swipe evade on
+    [defs() setBool:YES forKey:@"GOW.phoneLayoutV2"];
+    [defs() setBool:YES forKey:@"GOW.phoneLayoutV2Fix1"];
+    gowV2SetHidden(NO);
+    gowLog(@"migration phoneLayoutV2Fix1: old positions cleared, opacity 60, controls shown");
 }
 // Touch control appearance (Touch Layout sliders, read live in game).
 // Screenshot style (2026-12-21): cross D-pad with white arrows, ring
@@ -105,6 +136,7 @@ static double gowControlSize() {
 @property(nonatomic) BOOL leftActive;
 @property(nonatomic) CGPoint leftVector;   // -1..1
 @property(nonatomic) BOOL rightActive;    // right stick or finger look
+@property(nonatomic) BOOL editorPreview; // draw even while hidden (editor)
 @property(nonatomic) CGPoint rightVector;  // -1..1
 - (BOOL)hitAtPoint:(CGPoint)pt; // control, stick zone or evade-swipe zone?
 - (void)expirePulses; // clear timed evade / magic-cycle pulses
@@ -204,7 +236,7 @@ static double gowControlSize() {
     return pt.x < w * 0.42 && pt.y > h * 0.30;
 }
 - (BOOL)hitAtPoint:(CGPoint)pt {
-    if ([defs() boolForKey:@"GOW2.touchHidden"]) return NO;
+    if (gowV2Hidden()) return NO;
     return [self controlAtPoint:pt] != nil || [self lookZone:pt] ||
            [self stickZone:pt];
 }
@@ -450,7 +482,7 @@ static double gowControlSize() {
     return NO;
 }
 - (void)drawRect:(CGRect)rect {
-    if ([defs() boolForKey:@"GOW2.touchHidden"]) return;
+    if (gowV2Hidden() && !self.editorPreview) return;
     double opacity = gowControlOpacity();
     // Screenshot style at 70%: near-black fills, bright thin
     // borders/glyphs. Fills track the slider; lines floor at 75%.
@@ -681,6 +713,271 @@ static double gowControlSize() {
 }
 @end
 
+// ---- v2 Touch Layout editor (replaces the old PS2-pad editor) ----
+// Same launcher entry (GowShellVC touchLayout), nine phone controls.
+// Preview is the real in-game overlay view, so editor positions,
+// icons, opacity and size match gameplay exactly.
+@interface GowV2EditorView : UIView
+@property(nonatomic, strong) GowV2OverlayView *preview;
+@property(nonatomic, strong) NSMutableDictionary *handles;
+@property(nonatomic, strong) UIView *topBar;
+@property(nonatomic, strong) UISlider *opacitySlider;
+@property(nonatomic, strong) UISlider *sizeSlider;
+@property(nonatomic, strong) UILabel *opacityLabel;
+@property(nonatomic, strong) UILabel *sizeLabel;
+@property(nonatomic, strong) UIButton *controlsButton;
+@property(nonatomic, copy) void (^onClose)(void);
+- (void)sync;
+@end
+@implementation GowV2EditorView
+- (NSArray *)editorDefs {
+    // name, default center x/y, base w/h — mirrors controls().
+    return @[
+        @[@"block", @0.105, @0.300, @72, @72],
+        @[@"magic", @0.215, @0.165, @68, @68],
+        @[@"rage", @0.500, @0.145, @60, @60],
+        @[@"menu", @0.925, @0.135, @56, @56],
+        @[@"lstick", @0.170, @0.720, @120, @120],
+        @[@"action", @0.745, @0.460, @72, @72],
+        @[@"evade", @0.655, @0.680, @72, @72],
+        @[@"jump", @0.755, @0.760, @76, @76],
+        @[@"atk", @0.885, @0.700, @96, @96],
+    ];
+}
+- (UIButton *)barButton:(NSString *)title action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.titleLabel.minimumScaleFactor = 0.7;
+    b.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.16];
+    b.layer.cornerRadius = 9;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [self.topBar addSubview:b];
+    return b;
+}
+- (UILabel *)barLabel:(NSString *)text size:(CGFloat)size {
+    UILabel *l = [UILabel new];
+    l.text = text;
+    l.font = [UIFont systemFontOfSize:size weight:UIFontWeightSemibold];
+    l.textColor = [UIColor whiteColor];
+    l.adjustsFontSizeToFitWidth = YES;
+    l.minimumScaleFactor = 0.7;
+    [self.topBar addSubview:l];
+    return l;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.35];
+        self.preview = [[GowV2OverlayView alloc] initWithFrame:frame];
+        self.preview.editorPreview = YES;
+        self.preview.userInteractionEnabled = NO;
+        [self addSubview:self.preview];
+        self.handles = [NSMutableDictionary dictionary];
+        for (NSArray *d in [self editorDefs]) {
+            UIView *h = [UIView new];
+            h.accessibilityIdentifier = d[0];
+            h.backgroundColor = [UIColor clearColor];
+            h.layer.borderColor =
+                [[UIColor whiteColor] colorWithAlphaComponent:0.35].CGColor;
+            h.layer.borderWidth = 1;
+            h.layer.cornerRadius = 12;
+            UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+                initWithTarget:self action:@selector(dragHandle:)];
+            [h addGestureRecognizer:pan];
+            [self addSubview:h];
+            self.handles[d[0]] = h;
+        }
+        UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc]
+            initWithTarget:self action:@selector(pinchEditor:)];
+        [self addGestureRecognizer:pinch];
+        self.topBar = [UIView new];
+        self.topBar.backgroundColor =
+            [[UIColor blackColor] colorWithAlphaComponent:0.74];
+        self.topBar.layer.cornerRadius = 14;
+        self.topBar.layer.borderWidth = 0.75;
+        self.topBar.layer.borderColor =
+            [[UIColor whiteColor] colorWithAlphaComponent:0.35].CGColor;
+        [self addSubview:self.topBar];
+        UIButton *back = [self barButton:@"<" action:@selector(closeEditor)];
+        back.backgroundColor = [UIColor clearColor];
+        back.tag = 1;
+        UILabel *title = [self barLabel:@"Touch Layout" size:18];
+        title.tag = 2;
+        UILabel *opName = [self barLabel:@"Opacity" size:12]; opName.tag = 3;
+        UILabel *szName = [self barLabel:@"Size" size:12]; szName.tag = 4;
+        self.opacityLabel = [self barLabel:@"60%" size:12];
+        self.opacityLabel.textAlignment = NSTextAlignmentRight;
+        self.sizeLabel = [self barLabel:@"100%" size:12];
+        self.sizeLabel.textAlignment = NSTextAlignmentRight;
+        self.opacitySlider = [UISlider new];
+        self.opacitySlider.minimumValue = 0.15;
+        self.opacitySlider.maximumValue = 1.0;
+        [self.opacitySlider addTarget:self action:@selector(opacityChanged:)
+                     forControlEvents:UIControlEventValueChanged];
+        [self.topBar addSubview:self.opacitySlider];
+        self.sizeSlider = [UISlider new];
+        self.sizeSlider.minimumValue = 0.70;
+        self.sizeSlider.maximumValue = 1.30;
+        [self.sizeSlider addTarget:self action:@selector(sizeChanged:)
+                  forControlEvents:UIControlEventValueChanged];
+        [self.topBar addSubview:self.sizeSlider];
+        for (UISlider *sl in @[self.opacitySlider, self.sizeSlider]) {
+            sl.minimumTrackTintColor =
+                [UIColor colorWithRed:0.70 green:0.13 blue:0.17 alpha:1];
+            sl.maximumTrackTintColor = [UIColor whiteColor];
+            sl.thumbTintColor = [UIColor whiteColor];
+        }
+        UIButton *reset = [self barButton:@"Reset" action:@selector(resetLayout)];
+        reset.tag = 5;
+        self.controlsButton = [self barButton:@"Controls"
+                                       action:@selector(toggleControls)];
+        UIButton *done = [self barButton:@"Done" action:@selector(closeEditor)];
+        done.tag = 6;
+        done.backgroundColor =
+            [UIColor colorWithRed:0.70 green:0.13 blue:0.17 alpha:1];
+        UILabel *hint = [UILabel new];
+        hint.text = @"Drag to move  •  pinch to resize  •  hold / double-tap / flick = second action";
+        hint.font = [UIFont systemFontOfSize:12];
+        hint.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.9];
+        hint.textAlignment = NSTextAlignmentCenter;
+        hint.adjustsFontSizeToFitWidth = YES;
+        hint.minimumScaleFactor = 0.7;
+        hint.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.72];
+        hint.layer.cornerRadius = 16;
+        hint.clipsToBounds = YES;
+        hint.tag = 7;
+        hint.userInteractionEnabled = NO;
+        [self addSubview:hint];
+    }
+    return self;
+}
+- (void)sync {
+    double opacity = gowControlOpacity(), scale = gowControlSize();
+    self.opacitySlider.value = (float)opacity;
+    self.opacityLabel.text =
+        [NSString stringWithFormat:@"%.0f%%", opacity * 100];
+    self.sizeSlider.value = (float)scale;
+    self.sizeLabel.text = [NSString stringWithFormat:@"%.0f%%", scale * 100];
+    self.preview.alpha = gowV2Hidden() ? 0.45 : 1.0;
+    self.controlsButton.alpha = gowV2Hidden() ? 0.45 : 1.0;
+    [self.preview setNeedsDisplay];
+    [self setNeedsLayout];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect b = self.bounds;
+    CGFloat W = CGRectGetWidth(b), H = CGRectGetHeight(b);
+    if (W <= 0 || H <= 0) return;
+    self.preview.frame = b;
+    double scale = gowControlSize();
+    for (NSArray *d in [self editorDefs]) {
+        CGFloat nx = [d[1] doubleValue], ny = [d[2] doubleValue];
+        NSString *saved = [defs() stringForKey:
+            [@"GOW.touchLayout." stringByAppendingString:d[0]]];
+        if (saved.length) {
+            NSArray *parts = [saved componentsSeparatedByString:@","];
+            if (parts.count == 2) {
+                nx = [parts[0] doubleValue]; ny = [parts[1] doubleValue];
+            }
+        }
+        CGFloat w = [d[3] doubleValue] * scale;
+        CGFloat h = [d[4] doubleValue] * scale;
+        CGFloat cx = MIN(MAX(nx * W, w / 2), W - w / 2);
+        CGFloat cy = MIN(MAX(ny * H, h / 2), H - h / 2);
+        UIView *handle = self.handles[d[0]];
+        handle.frame = CGRectInset(
+            CGRectMake(cx - w / 2, cy - h / 2, w, h), -6, -6);
+    }
+    CGFloat margin = 16;
+    self.topBar.frame = CGRectMake(margin, 8, W - margin * 2, 52);
+    CGFloat bw = CGRectGetWidth(self.topBar.bounds);
+    UIView *back = [self.topBar viewWithTag:1];
+    UIView *title = [self.topBar viewWithTag:2];
+    UIView *opName = [self.topBar viewWithTag:3];
+    UIView *szName = [self.topBar viewWithTag:4];
+    UIView *reset = [self.topBar viewWithTag:5];
+    UIView *done = [self.topBar viewWithTag:6];
+    back.frame = CGRectMake(6, 8, 28, 36);
+    title.frame = CGRectMake(36, 8, 118, 36);
+    CGFloat sliderW = MAX(70, (bw - 36 - 118 - 78 - 86 - 78 - 70) / 2);
+    CGFloat x = 160;
+    opName.frame = CGRectMake(x, 4, sliderW - 44, 16);
+    self.opacityLabel.frame = CGRectMake(x + sliderW - 44, 4, 44, 16);
+    self.opacitySlider.frame = CGRectMake(x, 20, sliderW, 28);
+    x += sliderW + 16;
+    szName.frame = CGRectMake(x, 4, sliderW - 44, 16);
+    self.sizeLabel.frame = CGRectMake(x + sliderW - 44, 4, 44, 16);
+    self.sizeSlider.frame = CGRectMake(x, 20, sliderW, 28);
+    x += sliderW + 16;
+    reset.frame = CGRectMake(x, 8, 70, 36);
+    self.controlsButton.frame = CGRectMake(x + 78, 8, 86, 36);
+    done.frame = CGRectMake(bw - 86, 8, 78, 36);
+    UIView *hint = [self viewWithTag:7];
+    CGFloat hintW = MIN(W - 32, 560);
+    hint.frame = CGRectMake((W - hintW) / 2, H * 0.90, hintW, 32);
+    [self bringSubviewToFront:self.topBar];
+    [self bringSubviewToFront:hint];
+}
+- (void)dragHandle:(UIPanGestureRecognizer *)pan {
+    UIView *h = pan.view;
+    CGPoint move = [pan translationInView:self];
+    CGFloat W = CGRectGetWidth(self.bounds), H = CGRectGetHeight(self.bounds);
+    CGFloat x = MIN(MAX(h.center.x + move.x, 30), W - 30);
+    CGFloat y = MIN(MAX(h.center.y + move.y, 30), H - 30);
+    h.center = CGPointMake(x, y);
+    [pan setTranslation:CGPointZero inView:self];
+    [defs() setObject:[NSString stringWithFormat:@"%.4f,%.4f", x / W, y / H]
+               forKey:[@"GOW.touchLayout."
+                   stringByAppendingString:h.accessibilityIdentifier]];
+    [self.preview setNeedsDisplay];
+    if (pan.state == UIGestureRecognizerStateEnded ||
+        pan.state == UIGestureRecognizerStateCancelled) {
+        [defs() synchronize];
+        [self setNeedsLayout];
+    }
+}
+- (void)pinchEditor:(UIPinchGestureRecognizer *)pinch {
+    if (pinch.state != UIGestureRecognizerStateChanged) return;
+    double v = MAX(0.70, MIN(1.30, gowControlSize() * pinch.scale));
+    pinch.scale = 1.0;
+    [defs() setDouble:v forKey:@"GOW.controlSize"];
+    [defs() synchronize];
+    [self sync];
+}
+- (void)opacityChanged:(UISlider *)sl {
+    [defs() setDouble:sl.value forKey:@"GOW.controlOpacity"];
+    [defs() synchronize];
+    [self sync];
+}
+- (void)sizeChanged:(UISlider *)sl {
+    [defs() setDouble:sl.value forKey:@"GOW.controlSize"];
+    [defs() synchronize];
+    [self sync];
+}
+- (void)resetLayout {
+    for (NSArray *d in [self editorDefs])
+        [defs() removeObjectForKey:
+            [@"GOW.touchLayout." stringByAppendingString:d[0]]];
+    [defs() setDouble:0.60 forKey:@"GOW.controlOpacity"];
+    [defs() setDouble:1.0 forKey:@"GOW.controlSize"];
+    [defs() synchronize];
+    gowLog(@"editor reset to v2 defaults");
+    [self sync];
+}
+- (void)toggleControls {
+    gowV2SetHidden(!gowV2Hidden());
+    [defs() setInteger:2 forKey:@"DK5.touchMode"];
+    [defs() synchronize];
+    [self sync];
+}
+- (void)closeEditor {
+    self.hidden = YES;
+    if (self.onClose) self.onClose();
+}
+@end
+
 @interface GowV2TouchExtras : NSObject
 @property(nonatomic, strong) GowV2ExtrasWindow *window; // fallback only
 @property(nonatomic, strong) GowV2OverlayView *overlay;
@@ -806,7 +1103,7 @@ static double gowControlSize() {
     self.overlay.userInteractionEnabled = YES;
 }
 - (void)tick {
-    BOOL hidden = [defs() boolForKey:@"GOW2.touchHidden"];
+    BOOL hidden = gowV2Hidden();
     [self ensureOverlayVisible];
     self.overlay.hidden = hidden;
     // Re-assert ~4x/sec: DuoKit may rebuild its pad, and opacity /
@@ -849,17 +1146,18 @@ static void installV2TouchExtras(void) {
                                               selector:@selector(tick)];
     [extras.link addToRunLoop:[NSRunLoop mainRunLoop]
                       forMode:NSRunLoopCommonModes];
-    gowLog(@"v2 overlay installed");
+    gowLog(@"overlay installed (nine controls)");
     [extras tick];
 }
 
 
-// ---- injection entry ----
+// ---- injection entry: hook launcher editor + in-game overlay ----
 static void gowv2_noop_tick(id self, SEL cmd) {}
 static NSTimer *g_v2poll = nil;
 static BOOL gowv2_oldOverlayPresent(void) {
     Class old = objc_getClass("GowOverlayView");
     if (!old) return NO;
+    BOOL found = NO;
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)s).windows) {
@@ -869,29 +1167,207 @@ static BOOL gowv2_oldOverlayPresent(void) {
                 if ([x isKindOfClass:old]) {
                     x.hidden = YES;
                     x.userInteractionEnabled = NO;
-                    return YES;
+                    found = YES;
                 }
                 [stack addObjectsFromArray:x.subviews];
             }
         }
     }
-    return NO;
+    return found;
+}
+// GowShellVC hooks. Exact class/methods mapped from GowShell.mm and
+// verified in the build13 binary strings: GowShellVC, touchLayout,
+// viewDidLoad, viewWillLayoutSubviews, closeTouchEditor,
+// applySettings, setTouchHidden:, continueTapped.
+typedef void (*GowVoidIMP)(id, SEL);
+typedef void (*GowBoolIMP)(id, SEL, BOOL);
+static GowVoidIMP g_origViewDidLoad = NULL;
+static GowVoidIMP g_origViewWillLayout = NULL;
+static GowVoidIMP g_origCloseEditor = NULL;
+static GowVoidIMP g_origApplySettings = NULL;
+static GowBoolIMP g_origSetTouchHidden = NULL;
+static GowVoidIMP g_origContinue = NULL;
+static const void *kGowV2EditorKey = &kGowV2EditorKey;
+
+static GowV2EditorView *gowv2_editorFor(id shell, BOOL create) {
+    GowV2EditorView *ed = objc_getAssociatedObject(shell, kGowV2EditorKey);
+    if (!ed && create) {
+        UIView *host = ((UIViewController *)shell).view;
+        ed = [[GowV2EditorView alloc] initWithFrame:host.bounds];
+        ed.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        ed.hidden = YES;
+        __weak id weakShell = shell;
+        ed.onClose = ^{
+            id strongShell = weakShell;
+            if (!strongShell) return;
+            @try {
+                [strongShell setValue:@NO forKey:@"touchEditorOpen"];
+                UIView *old = [strongShell valueForKey:@"touchEditor"];
+                old.hidden = YES;
+            } @catch (__unused NSException *e) {}
+            [(UIViewController *)strongShell
+                setNeedsUpdateOfSupportedInterfaceOrientations];
+            gowLog(@"v2 editor closed");
+        };
+        [host addSubview:ed];
+        objc_setAssociatedObject(shell, kGowV2EditorKey, ed,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return ed;
+}
+static void gowv2_hideOldEditor(id shell) {
+    @try {
+        UIView *old = [shell valueForKey:@"touchEditor"];
+        if (old) { old.hidden = YES; old.userInteractionEnabled = NO; }
+    } @catch (__unused NSException *e) {}
+}
+static void gowv2_relabel(UIView *v) {
+    if ([v isKindOfClass:[UILabel class]]) {
+        UILabel *l = (UILabel *)v;
+        if ([l.text isEqualToString:@"Finger look"])
+            l.text = @"Swipe evade";
+        else if ([l.text containsString:@"PS2 buttons"])
+            l.text = @"Phone layout  •  edit";
+    }
+    for (UIView *sub in v.subviews) gowv2_relabel(sub);
+}
+static BOOL gowv2_editorOpen(id shell) {
+    @try {
+        return [[shell valueForKey:@"touchEditorOpen"] boolValue];
+    } @catch (__unused NSException *e) { return NO; }
+}
+static void gowv2_showEditor(id shell) {
+    UIView *host = ((UIViewController *)shell).view;
+    BOOL landscape =
+        CGRectGetWidth(host.bounds) > CGRectGetHeight(host.bounds);
+    gowv2_hideOldEditor(shell);
+    GowV2EditorView *ed = gowv2_editorFor(shell, YES);
+    ed.frame = host.bounds;
+    if (landscape) {
+        BOOL wasHidden = ed.hidden;
+        ed.hidden = NO;
+        [host bringSubviewToFront:ed];
+        [ed sync];
+        [ed layoutIfNeeded];
+        if (wasHidden) gowLog(@"v2 editor opened (nine controls)");
+    } else {
+        ed.hidden = YES; // revealed by viewWillLayout once rotated
+    }
+}
+static void gowv2_viewDidLoad(id self, SEL cmd) {
+    if (g_origViewDidLoad) g_origViewDidLoad(self, cmd);
+    gowv2_hideOldEditor(self);
+    gowv2_relabel(((UIViewController *)self).view);
+    gowLog(@"dylib loaded, launcher editor hook active");
+}
+static void gowv2_viewWillLayout(id self, SEL cmd) {
+    if (g_origViewWillLayout) g_origViewWillLayout(self, cmd);
+    // Original may have unhidden the old PS2 editor; never show it.
+    gowv2_hideOldEditor(self);
+    gowv2_relabel(((UIViewController *)self).view);
+    if (gowv2_editorOpen(self)) {
+        gowv2_showEditor(self);
+    } else {
+        GowV2EditorView *ed = gowv2_editorFor(self, NO);
+        if (ed) { ed.hidden = YES; ed.frame =
+            ((UIViewController *)self).view.bounds; }
+    }
+}
+static void gowv2_touchLayout(id self, SEL cmd) {
+    gowV2Migrate();
+    @try { [self setValue:@YES forKey:@"touchEditorOpen"]; }
+    @catch (__unused NSException *e) {}
+    if ([self respondsToSelector:@selector(requestLandscape)])
+        [self performSelector:@selector(requestLandscape)];
+    gowv2_showEditor(self);
+}
+static void gowv2_closeEditor(id self, SEL cmd) {
+    if (g_origCloseEditor) g_origCloseEditor(self, cmd);
+    GowV2EditorView *ed = gowv2_editorFor(self, NO);
+    if (ed) ed.hidden = YES;
+    gowv2_hideOldEditor(self);
+}
+static void gowv2_applySettings(id self, SEL cmd) {
+    if (g_origApplySettings) g_origApplySettings(self, cmd);
+    gowV2Migrate();
+}
+static void gowv2_setTouchHidden(id self, SEL cmd, BOOL hidden) {
+    if (g_origSetTouchHidden) g_origSetTouchHidden(self, cmd, hidden);
+    gowV2SetHidden(hidden);
+    GowV2EditorView *ed = gowv2_editorFor(self, NO);
+    if (ed) [ed sync];
+}
+static void gowv2_continue(id self, SEL cmd) {
+    gowV2Migrate();
+    gowV2SetHidden(NO); // CONTINUE forces controls shown, both keys
+    GowV2EditorView *ed = gowv2_editorFor(self, NO);
+    if (ed) ed.hidden = YES;
+    gowLog(@"CONTINUE: v2 controls forced shown");
+    if (g_origContinue) g_origContinue(self, cmd);
+}
+static void gowv2_hook(Class cls, SEL sel, IMP imp, IMP *origOut,
+                       const char *name) {
+    Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+    if (!m) {
+        gowLog([NSString stringWithFormat:@"hook MISSING %s", name]);
+        return;
+    }
+    IMP orig = method_setImplementation(m, imp);
+    if (origOut) *origOut = orig;
+    gowLog([NSString stringWithFormat:@"hook ok %s", name]);
 }
 __attribute__((constructor)) static void gowv2_install(void) {
+    gowLog(@"dylib constructor loaded (editor fix)");
     // Stop the built-in overlay writer: its tick would publish
     // zero buttons over ours every frame.
     Class extras = objc_getClass("GowTouchExtras");
     if (extras) {
         Method m = class_getInstanceMethod(extras, @selector(tick));
         if (m) method_setImplementation(m, (IMP)gowv2_noop_tick);
+        gowLog(@"hook ok GowTouchExtras tick neutralised");
+    } else {
+        gowLog(@"hook MISSING GowTouchExtras");
+    }
+    Class shell = objc_getClass("GowShellVC");
+    if (shell) {
+        gowv2_hook(shell, @selector(viewDidLoad),
+                   (IMP)gowv2_viewDidLoad, (IMP *)&g_origViewDidLoad,
+                   "GowShellVC viewDidLoad");
+        gowv2_hook(shell, @selector(viewWillLayoutSubviews),
+                   (IMP)gowv2_viewWillLayout, (IMP *)&g_origViewWillLayout,
+                   "GowShellVC viewWillLayoutSubviews");
+        gowv2_hook(shell, @selector(touchLayout),
+                   (IMP)gowv2_touchLayout, NULL,
+                   "GowShellVC touchLayout");
+        gowv2_hook(shell, @selector(closeTouchEditor),
+                   (IMP)gowv2_closeEditor, (IMP *)&g_origCloseEditor,
+                   "GowShellVC closeTouchEditor");
+        gowv2_hook(shell, @selector(applySettings),
+                   (IMP)gowv2_applySettings, (IMP *)&g_origApplySettings,
+                   "GowShellVC applySettings");
+        gowv2_hook(shell, @selector(setTouchHidden:),
+                   (IMP)gowv2_setTouchHidden, (IMP *)&g_origSetTouchHidden,
+                   "GowShellVC setTouchHidden:");
+        gowv2_hook(shell, @selector(continueTapped),
+                   (IMP)gowv2_continue, (IMP *)&g_origContinue,
+                   "GowShellVC continueTapped");
+    } else {
+        gowLog(@"hook MISSING GowShellVC");
     }
     dispatch_async(dispatch_get_main_queue(), ^{
+        gowV2Migrate();
+        // Shell truncates GOW.log at postFinishLaunch, after the
+        // constructor line; re-log so the sent log proves load.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            gowLog(@"dylib loaded (post-shell, editor fix)");
+        });
         g_v2poll = [NSTimer scheduledTimerWithTimeInterval:0.5
             repeats:YES block:^(NSTimer *timer) {
             if (gowv2_oldOverlayPresent()) {
                 installV2TouchExtras();
-                // Keep hiding the old overlay; its watchdog is dead
-                // but CONTINUE may re-show the view once.
                 gowv2_oldOverlayPresent();
             }
         }];
